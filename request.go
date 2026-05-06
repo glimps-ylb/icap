@@ -39,7 +39,7 @@ type Request struct {
 	Preview    []byte               // the body data for an ICAP preview
 
 	// The HTTP messages.
-	Request  *http.Request
+	Request *http.Request
 	Response *http.Response
 }
 
@@ -218,6 +218,18 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 			req.Response.Body = bodyReader
 		} else {
 			req.Response.Body = emptyReader(0)
+		}
+	}
+
+	// handle no reshdr lazy implem
+	if req.Method == "RESPMOD" && req.Response == nil {
+		req.Response = &http.Response{
+			Proto:      "HTTP/1.1",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Header:     make(http.Header),
+			Body:       bodyReader,
+			Request:    req.Request,
 		}
 	}
 

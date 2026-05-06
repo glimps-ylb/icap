@@ -38,7 +38,7 @@ type ResponseWriter interface {
 	// Then it sends an HTTP header if httpMessage is not nil.
 	// httpMessage may be an *http.Request or an *http.Response.
 	// hasBody should be true if there will be calls to Write(), generating a message body.
-	WriteHeader(code int, httpMessage interface{}, hasBody bool)
+	WriteHeader(code int, httpMessage any, hasBody bool)
 }
 
 type respWriter struct {
@@ -71,7 +71,7 @@ func (w *respWriter) WriteRaw(p string) {
 	w.wroteRaw = true
 }
 
-func (w *respWriter) WriteHeader(code int, httpMessage interface{}, hasBody bool) {
+func (w *respWriter) WriteHeader(code int, httpMessage any, hasBody bool) {
 	if w.wroteHeader {
 		log.Println("Called WriteHeader twice on the same connection")
 		return

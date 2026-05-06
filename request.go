@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -83,12 +82,12 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 	var prevKey string
 	var prevValue int
 	for _, item := range eList {
-		eq := strings.Index(item, "=")
-		if eq == -1 {
+		before, after, ok := strings.Cut(item, "=")
+		if !ok {
 			return nil, &badStringError{"malformed Encapsulated: header", s}
 		}
-		key := item[:eq]
-		value, err := strconv.Atoi(item[eq+1:])
+		key := before
+		value, err := strconv.Atoi(after)
 		if err != nil {
 			return nil, &badStringError{"malformed Encapsulated: header", s}
 		}
@@ -145,12 +144,12 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 	if hasBody {
 		if p := req.Header.Get("Preview"); p != "" {
 			moreBody := false
-			
+
 			if previewSize, err := strconv.Atoi(p); err != nil && previewSize > 0 {
 				moreBody = true
 			}
-			
-			req.Preview, err = ioutil.ReadAll(newChunkedReader(b))
+
+			req.Preview, err = io.ReadAll(newChunkedReader(b))
 			if err != nil {
 				if strings.Contains(err.Error(), "ieof") {
 					// The data ended with "0; ieof", which the HTTP chunked reader doesn't understand.
@@ -164,9 +163,9 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 			if moreBody {
 				r = io.MultiReader(r, &continueReader{buf: b})
 			}
-			bodyReader = ioutil.NopCloser(r)
+			bodyReader = io.NopCloser(r)
 		} else {
-			bodyReader = ioutil.NopCloser(newChunkedReader(b))
+			bodyReader = io.NopCloser(newChunkedReader(b))
 		}
 	}
 

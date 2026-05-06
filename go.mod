@@ -1,3 +1,3 @@
-module github.com/egirna/icap
+module github.com/glimps-re/icap
 
-go 1.17
+go 1.26

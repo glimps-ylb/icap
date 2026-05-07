@@ -9,12 +9,13 @@ package icap
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
-
 	"runtime/debug"
 	"time"
 )
@@ -61,11 +62,10 @@ func newConn(rwc net.Conn, handler Handler) (c *conn, err error) {
 }
 
 // Read next request from connection.
-func (c *conn) readRequest() (w *respWriter, err error) {
+func (c *conn) readRequest(ctx context.Context) (w *respWriter, err error) {
 	var req *Request
-	if req, err = ReadRequest(c.buf); err != nil {
+	if req, err = ReadRequest(ctx, c.buf); err != nil {
 		return nil, err
-
 	}
 	if req == nil {
 		req = new(Request)
@@ -83,19 +83,22 @@ func (c *conn) readRequest() (w *respWriter, err error) {
 // Close the connection.
 func (c *conn) close() {
 	if c.buf != nil {
-		c.buf.Flush()
+		if err := c.buf.Flush(); err != nil {
+			log.Printf("cannot flush conn buffer : %s", err)
+		}
 		c.buf = nil
 	}
 	if c.rwc != nil {
-		c.rwc.Close()
+		if err := c.rwc.Close(); err != nil {
+			log.Printf("cannot close conn : %s", err)
+		}
 		c.rwc = nil
 	}
 }
 
 // Serve a new connection.
-func (c *conn) serve(debugLevel int) {
+func (c *conn) serve(ctx context.Context, debugLevel int) {
 	defer func() {
-
 		err := recover()
 		if err == nil {
 			return
@@ -105,21 +108,24 @@ func (c *conn) serve(debugLevel int) {
 		fmt.Fprintf(&buf, "icap: panic serving %v: %v\n", c.remoteAddr, err)
 		buf.Write(debug.Stack())
 		log.Print(buf.String())
-
 	}()
 	for {
 		var w *respWriter
-		w, err := c.readRequest()
+		w, err := c.readRequest(ctx)
 		// In a case of parsing error there should be an option to handle a dummy request to not fail the whole service.
 		if w == nil {
-			c.rwc.Close()
+			if err := c.rwc.Close(); err != nil {
+				log.Printf("cannot close response writer : %s", err)
+			}
 
 			break
 		}
 		if err != nil {
 
 			log.Println("error while reading request:", err)
-			c.rwc.Close()
+			if err := c.rwc.Close(); err != nil {
+				log.Printf("cannot close response writer : %s", err)
+			}
 			break
 
 		}
@@ -143,21 +149,21 @@ type Server struct {
 // ListenAndServe listens on the TCP network address srv.Addr and then
 // calls Serve to handle requests on incoming connections.  If
 // srv.Addr is blank, ":1344" is used.
-func (srv *Server) ListenAndServe() error {
+func (srv *Server) ListenAndServe(ctx context.Context) error {
 	addr := srv.Addr
 	if addr == "" {
 		addr = ":1344"
 	}
-	l, err := net.Listen("tcp", addr)
+	var nlc net.ListenConfig
+	l, err := nlc.Listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
-	return srv.Serve(l)
+	return srv.Serve(ctx, l)
 }
 
 // ListenAndServeTLS ---
-func (srv *Server) ListenAndServeTLS(cert, key string) error {
-
+func (srv *Server) ListenAndServeTLS(ctx context.Context, cert, key string) error {
 	cer, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {
 		return err
@@ -172,14 +178,18 @@ func (srv *Server) ListenAndServeTLS(cert, key string) error {
 	if err != nil {
 		return err
 	}
-	return srv.Serve(l)
+	return srv.Serve(ctx, l)
 }
 
 // Serve accepts incoming connections on the Listener l, creating a
 // new service thread for each.  The service threads read requests and
 // then call srv.Handler to reply to them.
-func (srv *Server) Serve(l net.Listener) error {
-	defer l.Close()
+func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
+	defer func() {
+		if err := l.Close(); err != nil {
+			return
+		}
+	}()
 	handler := srv.Handler
 	if handler == nil {
 		handler = DefaultServeMux
@@ -188,46 +198,51 @@ func (srv *Server) Serve(l net.Listener) error {
 	for {
 		rw, err := l.Accept()
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
 				log.Printf("icap: Accept error: %v", err)
 				continue
 			}
 			return err
 		}
 		if srv.ReadTimeout != 0 {
-			rw.SetReadDeadline(time.Now().Add(srv.ReadTimeout))
+			if err := rw.SetReadDeadline(time.Now().Add(srv.ReadTimeout)); err != nil {
+				log.Printf("cannot set read deadline : %s", err)
+			}
 		}
 		if srv.WriteTimeout != 0 {
-			rw.SetWriteDeadline(time.Now().Add(srv.WriteTimeout))
+			if err := rw.SetWriteDeadline(time.Now().Add(srv.WriteTimeout)); err != nil {
+				log.Printf("cannot set writer deadline : %s", err)
+			}
 		}
 		c, err := newConn(rw, handler)
 		if err != nil {
 			continue
 		}
-		go c.serve(srv.DebugLevel)
+		go c.serve(ctx, srv.DebugLevel)
 	}
 	// The next line is only there to see one specific edge case whichc should never happen.
-	panic("Shuold never be reached")
+	panic("Should never be reached") //nolint: govet // debug line
 }
 
 // Serve accepts incoming ICAP connections on the listener l,
 // creating a new service thread for each.  The service threads
 // read requests and then call handler to reply to them.
-func Serve(l net.Listener, handler Handler) error {
+func Serve(ctx context.Context, l net.Listener, handler Handler) error {
 	srv := &Server{Handler: handler}
-	return srv.Serve(l)
+	return srv.Serve(ctx, l)
 }
 
 // ListenAndServe listens on the TCP network address addr
 // and then calls Serve with handler to handle requests
 // on incoming connections.
-func ListenAndServe(addr string, handler Handler) error {
+func ListenAndServe(ctx context.Context, addr string, handler Handler) error {
 	server := &Server{Addr: addr, Handler: handler}
-	return server.ListenAndServe()
+	return server.ListenAndServe(ctx)
 }
 
 // ListenAndServeTLS --
-func ListenAndServeTLS(addr, cert, key string, handler Handler) error {
+func ListenAndServeTLS(ctx context.Context, addr, cert, key string, handler Handler) error {
 	server := &Server{Addr: addr, Handler: handler}
-	return server.ListenAndServeTLS(cert, key)
+	return server.ListenAndServeTLS(ctx, cert, key)
 }

@@ -61,7 +61,7 @@ func cleanPath(p string) string {
 // Most-specific (longest) pattern wins
 func (mux *ServeMux) match(path string) Handler {
 	var h Handler
-	var n = 0
+	n := 0
 	for k, v := range mux.m {
 		if !pathMatch(k, path) {
 			continue
@@ -133,7 +133,7 @@ func NotFound(w ResponseWriter, r *Request) {
 }
 
 // NotFoundHandler returns a simple request handler
-// that replies to each request with a ``404 page not found'' reply.
+// that replies to each request with a “404 page not found” reply.
 func NotFoundHandler() Handler { return HandlerFunc(NotFound) }
 
 // Redirect to a fixed URL

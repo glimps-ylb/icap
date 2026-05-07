@@ -69,6 +69,9 @@ func (cr *chunkedReader) Read(b []uint8) (n int, err error) {
 		b = b[0:cr.n]
 	}
 	n, cr.err = cr.r.Read(b)
+	if n < 0 {
+		return 0, errors.New("chunkreader: reader returned negative count from Read")
+	}
 	cr.n -= uint64(n)
 	if cr.n == 0 && cr.err == nil {
 		// end of chunk (CRLF)
@@ -89,9 +92,10 @@ func readLine(b *bufio.Reader) (p []byte, err error) {
 	if p, err = b.ReadSlice('\n'); err != nil {
 		// We always know when EOF is coming.
 		// If the caller asked for a line, there should be a line.
-		if err == io.EOF {
+		switch {
+		case errors.Is(err, io.EOF):
 			err = io.ErrUnexpectedEOF
-		} else if err == bufio.ErrBufferFull {
+		case errors.Is(err, bufio.ErrBufferFull):
 			err = errLineTooLong
 		}
 		return nil, err
@@ -136,7 +140,6 @@ type chunkedWriter struct {
 // NOTE: Note that the corresponding chunk-writing procedure in Conn.Write has
 // a bug since it does not check for success of io.WriteString
 func (cw *chunkedWriter) Write(data []byte) (n int, err error) {
-
 	// Don't send 0-length data. It looks like EOF for chunked encoding.
 	if len(data) == 0 {
 		return 0, nil
@@ -167,7 +170,7 @@ func parseHexUint(v []byte) (n uint64, err error) {
 		n <<= 4
 		switch {
 		case '0' <= b && b <= '9':
-			b = b - '0'
+			b -= '0'
 		case 'a' <= b && b <= 'f':
 			b = b - 'a' + 10
 		case 'A' <= b && b <= 'F':

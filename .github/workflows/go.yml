@@ -1,0 +1,22 @@
+name: Go
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.25"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: glimps-re/go-actions@v0.4.0
+        with:
+          go-private-repo: github.com/glimps-re/*
+          go-private-token: ${{ secrets.GO_PRIVATE_TOKEN }}

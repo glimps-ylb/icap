@@ -38,7 +38,7 @@ type ResponseWriter interface {
 	// Then it sends an HTTP header if httpMessage is not nil.
 	// httpMessage may be an *http.Request or an *http.Response.
 	// hasBody should be true if there will be calls to Write(), generating a message body.
-	WriteHeader(code int, httpMessage interface{}, hasBody bool)
+	WriteHeader(code int, httpMessage any, hasBody bool)
 }
 
 type respWriter struct {
@@ -67,11 +67,14 @@ func (w *respWriter) Write(p []byte) (n int, err error) {
 
 func (w *respWriter) WriteRaw(p string) {
 	bw := w.conn.buf.Writer
-	io.WriteString(bw, p)
+	_, err := io.WriteString(bw, p)
+	if err != nil {
+		log.Printf("respWriter cannot WriteRaw : %s", err)
+	}
 	w.wroteRaw = true
 }
 
-func (w *respWriter) WriteHeader(code int, httpMessage interface{}, hasBody bool) {
+func (w *respWriter) WriteHeader(code int, httpMessage any, hasBody bool) {
 	if w.wroteHeader {
 		log.Println("Called WriteHeader twice on the same connection")
 		return
@@ -113,13 +116,12 @@ func (w *respWriter) WriteHeader(code int, httpMessage interface{}, hasBody bool
 				method = method[0:3]
 			}
 			method = strings.ToLower(method)
-			encap = fmt.Sprintf("%s-body=0", method)
+			encap = method + "-body=0"
 		} else {
 			encap = "null-body=0"
 		}
 	}
 
-	w.header.Set("Encapsulated", encap)
 	if _, ok := w.header["Date"]; !ok {
 		w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
 	}
@@ -131,12 +133,28 @@ func (w *respWriter) WriteHeader(code int, httpMessage interface{}, hasBody bool
 	if status == "" {
 		status = fmt.Sprintf("status code %d", code)
 	}
-	fmt.Fprintf(bw, "ICAP/1.0 %d %s\r\n", code, status)
-	w.header.Write(bw)
-	io.WriteString(bw, "\r\n")
+	if _, err = fmt.Fprintf(bw, "ICAP/1.0 %d %s\r\n", code, status); err != nil {
+		log.Printf("cannot write on conn buffer : %s", err)
+	}
+	if err := w.header.Write(bw); err != nil {
+		log.Printf("cannot write header : %s", err)
+	}
+
+	// ensure that Encapsulated header is the last one
+	h := http.Header{}
+	h.Set("Encapsulated", encap)
+	if err := h.Write(bw); err != nil {
+		log.Printf("cannot writer encapsulated header : %s", err)
+	}
+
+	if _, err := io.WriteString(bw, "\r\n"); err != nil {
+		log.Printf("cannot write http header : %s", err)
+	}
 
 	if header != nil {
-		bw.Write(header)
+		if _, err := bw.Write(header); err != nil {
+			log.Printf("cannot write http header : %s", err)
+		}
 	}
 
 	w.wroteHeader = true
@@ -152,12 +170,18 @@ func (w *respWriter) finishRequest() {
 	}
 
 	if w.cw != nil && !w.wroteRaw {
-		w.cw.Close()
+		if err := w.cw.Close(); err != nil {
+			log.Printf("cannot close resp writer : %s", err)
+		}
 		w.cw = nil
-		io.WriteString(w.conn.buf, "\r\n")
+		if _, err := io.WriteString(w.conn.buf, "\r\n"); err != nil {
+			log.Printf("cannot write to finalize response : %s", err)
+		}
 	}
 
-	w.conn.buf.Flush()
+	if err := w.conn.buf.Flush(); err != nil {
+		log.Printf("cannot flush buffer : %s", err)
+	}
 }
 
 // httpRequestHeader returns the headers for an HTTP request
@@ -166,9 +190,7 @@ func httpRequestHeader(req *http.Request) (hdr []byte, err error) {
 	buf := new(bytes.Buffer)
 
 	if req.URL == nil {
-		if err != nil {
-			return nil, errors.New("icap: httpRequestHeader called on Request with no URL")
-		}
+		return nil, errors.New("icap: httpRequestHeader called on Request with no URL")
 	}
 
 	host := req.URL.Host
@@ -180,11 +202,17 @@ func httpRequestHeader(req *http.Request) (hdr []byte, err error) {
 	uri := req.URL.String()
 
 	fmt.Fprintf(buf, "%s %s %s\r\n", valueOrDefault(req.Method, "GET"), uri, valueOrDefault(req.Proto, "HTTP/1.1"))
-	req.Header.WriteSubset(buf, map[string]bool{
+	err = req.Header.WriteSubset(buf, map[string]bool{
 		"Transfer-Encoding": true,
 		"Content-Length":    true,
 	})
-	io.WriteString(buf, "\r\n")
+	if err != nil {
+		return
+	}
+	_, err = io.WriteString(buf, "\r\n")
+	if err != nil {
+		return
+	}
 
 	return buf.Bytes(), nil
 }
@@ -208,14 +236,23 @@ func httpResponseHeader(resp *http.Response) (hdr []byte, err error) {
 	}
 	fmt.Fprintf(buf, "%s %d %s\r\n", proto, resp.StatusCode, text)
 	if _, xIcap206Exists := resp.Header["X-Icap-206"]; xIcap206Exists {
-		resp.Header.Write(buf)
+		err = resp.Header.Write(buf)
+		if err != nil {
+			return
+		}
 	} else {
-		resp.Header.WriteSubset(buf, map[string]bool{
+		err = resp.Header.WriteSubset(buf, map[string]bool{
 			"Transfer-Encoding": true,
 			"Content-Length":    false,
 		})
+		if err != nil {
+			return
+		}
 	}
-	io.WriteString(buf, "\r\n")
+	_, err = io.WriteString(buf, "\r\n")
+	if err != nil {
+		return
+	}
 
 	return buf.Bytes(), nil
 }

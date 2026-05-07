@@ -10,9 +10,10 @@ package icap
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -43,7 +44,7 @@ type Request struct {
 }
 
 // ReadRequest reads and parses a request from b.
-func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
+func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err error) {
 	tp := textproto.NewReader(b.Reader)
 	req = new(Request)
 
@@ -51,7 +52,7 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 	var s string
 	s, err = tp.ReadLine()
 	if err != nil {
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
 		return nil, err
@@ -83,12 +84,12 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 	var prevKey string
 	var prevValue int
 	for _, item := range eList {
-		eq := strings.Index(item, "=")
-		if eq == -1 {
+		before, after, ok := strings.Cut(item, "=")
+		if !ok {
 			return nil, &badStringError{"malformed Encapsulated: header", s}
 		}
-		key := item[:eq]
-		value, err := strconv.Atoi(item[eq+1:])
+		key := before
+		value, err := strconv.Atoi(after)
 		if err != nil {
 			return nil, &badStringError{"malformed Encapsulated: header", s}
 		}
@@ -145,12 +146,12 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 	if hasBody {
 		if p := req.Header.Get("Preview"); p != "" {
 			moreBody := false
-			
+
 			if previewSize, err := strconv.Atoi(p); err != nil && previewSize > 0 {
 				moreBody = true
 			}
-			
-			req.Preview, err = ioutil.ReadAll(newChunkedReader(b))
+
+			req.Preview, err = io.ReadAll(newChunkedReader(b))
 			if err != nil {
 				if strings.Contains(err.Error(), "ieof") {
 					// The data ended with "0; ieof", which the HTTP chunked reader doesn't understand.
@@ -164,9 +165,9 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 			if moreBody {
 				r = io.MultiReader(r, &continueReader{buf: b})
 			}
-			bodyReader = ioutil.NopCloser(r)
+			bodyReader = io.NopCloser(r)
 		} else {
-			bodyReader = ioutil.NopCloser(newChunkedReader(b))
+			bodyReader = io.NopCloser(newChunkedReader(b))
 		}
 	}
 
@@ -175,24 +176,24 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 		invalidURLEscapeFixed := false
 		req.Request, err = http.ReadRequest(bufio.NewReader(bytes.NewBuffer(rawReqHdr)))
 		if err != nil && strings.Contains(err.Error(), "invalid URL escape") {
-			//Fix the request url
+			// Fix the request url
 			// Convert the rawReqHdr to string
-			// find the url\path start and end(sould be in the status line
+			// find the url\path start and end(should be in the status line
 			// convert the percents into %25
 			// Then reparse the whole request
 			rawReqHdrStr := string(rawReqHdr)
 			result := strings.Split(rawReqHdrStr, "\n")
-			result[0] = strings.Replace(result[0], "%", "%25", -1)
+			result[0] = strings.ReplaceAll(result[0], "%", "%25")
 			// The next is a compromise since when adding "\r\n" it causes the request parsing to fail
 			newReq := strings.Join(result, "\n")
-			req.Request, err = http.ReadRequest(bufio.NewReader(bytes.NewBuffer([]byte(newReq))))
+			req.Request, err = http.ReadRequest(bufio.NewReader(bytes.NewBufferString(newReq)))
 			if err != nil {
-				return req, fmt.Errorf("error while parsing HTTP request: %v", err)
+				return req, fmt.Errorf("error while parsing HTTP request: %w", err)
 			}
 			invalidURLEscapeFixed = true
 		}
 		if err != nil && !invalidURLEscapeFixed {
-			return req, fmt.Errorf("error while parsing HTTP request: %v", err)
+			return req, fmt.Errorf("error while parsing HTTP request: %w", err)
 		}
 
 		if req.Method == "REQMOD" {
@@ -206,11 +207,11 @@ func ReadRequest(b *bufio.ReadWriter) (req *Request, err error) {
 	if rawRespHdr != nil {
 		request := req.Request
 		if request == nil {
-			request, _ = http.NewRequest("GET", "/", nil)
+			request, _ = http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 		}
 		req.Response, err = http.ReadResponse(bufio.NewReader(bytes.NewBuffer(rawRespHdr)), request)
 		if err != nil {
-			return req, fmt.Errorf("error while parsing HTTP response: %v", err)
+			return req, fmt.Errorf("error while parsing HTTP response: %w", err)
 		}
 
 		if req.Method == "RESPMOD" {

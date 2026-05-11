@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -100,6 +101,19 @@ func (c *conn) close() {
 	}
 }
 
+// write400 sends a minimal ICAP 400 Bad Request response directly to the
+// connection buffer and flushes it. Used when no respWriter exists yet.
+func (c *conn) write400() {
+	_, err := fmt.Fprintf(c.buf, "ICAP/1.0 400 Bad Request\r\nConnection: close\r\nEncapsulated: null-body=0\r\n\r\n")
+	if err != nil {
+		log.Printf("icap: write400: %s", err)
+		return
+	}
+	if err := c.buf.Flush(); err != nil {
+		log.Printf("icap: write400 flush: %s", err)
+	}
+}
+
 // Serve a new connection.
 func (c *conn) serve(ctx context.Context, maxPreviewBytes int) {
 	defer func() {
@@ -118,6 +132,10 @@ func (c *conn) serve(ctx context.Context, maxPreviewBytes int) {
 		w, err := c.readRequest(ctx, maxPreviewBytes)
 		// In a case of parsing error there should be an option to handle a dummy request to not fail the whole service.
 		if w == nil {
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				log.Printf("icap: bad request from %s: %v", c.remoteAddr, err)
+				c.write400()
+			}
 			if err := c.rwc.Close(); err != nil {
 				log.Printf("cannot close response writer : %s", err)
 			}

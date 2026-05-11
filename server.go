@@ -116,7 +116,7 @@ func (c *conn) write400() {
 }
 
 // Serve a new connection.
-func (c *conn) serve(ctx context.Context, maxPreviewBytes int) {
+func (c *conn) serve(ctx context.Context, maxPreviewBytes int, readTimeout time.Duration) {
 	defer func() {
 		err := recover()
 		if err == nil {
@@ -148,6 +148,11 @@ func (c *conn) serve(ctx context.Context, maxPreviewBytes int) {
 		w.finishRequest()
 		if strings.EqualFold(w.header.Get("Connection"), "close") {
 			break
+		}
+		if readTimeout != 0 {
+			if err := c.rwc.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+				log.Printf("icap: set read deadline: %s", err)
+			}
 		}
 	}
 
@@ -257,7 +262,7 @@ func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
 		if maxPreview == 0 {
 			maxPreview = DefaultMaxPreviewBytes
 		}
-		go c.serve(ctx, maxPreview)
+		go c.serve(ctx, maxPreview, srv.ReadTimeout)
 	}
 }
 

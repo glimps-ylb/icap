@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"sync"
 	"time"
 )
 
@@ -97,7 +98,7 @@ func (c *conn) close() {
 }
 
 // Serve a new connection.
-func (c *conn) serve(ctx context.Context, debugLevel int) {
+func (c *conn) serve(ctx context.Context) {
 	defer func() {
 		err := recover()
 		if err == nil {
@@ -173,7 +174,10 @@ func (srv *Server) ListenAndServeTLS(ctx context.Context, cert, key string) erro
 		addr = ":1344"
 	}
 
-	config := &tls.Config{Certificates: []tls.Certificate{cer}}
+	config := &tls.Config{
+		Certificates: []tls.Certificate{cer},
+		MinVersion:   tls.VersionTLS12,
+	}
 	l, err := tls.Listen("tcp", addr, config)
 	if err != nil {
 		return err
@@ -185,11 +189,21 @@ func (srv *Server) ListenAndServeTLS(ctx context.Context, cert, key string) erro
 // new service thread for each.  The service threads read requests and
 // then call srv.Handler to reply to them.
 func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
-	defer func() {
-		if err := l.Close(); err != nil {
-			return
-		}
+	var once sync.Once
+	closeListener := func() {
+		once.Do(func() {
+			if err := l.Close(); err != nil {
+				log.Printf("icap: error closing listener: %v", err)
+			}
+		})
+	}
+	defer closeListener()
+
+	go func() {
+		<-ctx.Done()
+		closeListener()
 	}()
+
 	handler := srv.Handler
 	if handler == nil {
 		handler = DefaultServeMux
@@ -198,6 +212,9 @@ func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
 	for {
 		rw, err := l.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				log.Printf("icap: Accept error: %v", err)
@@ -219,10 +236,8 @@ func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
 		if err != nil {
 			continue
 		}
-		go c.serve(ctx, srv.DebugLevel)
+		go c.serve(ctx)
 	}
-	// The next line is only there to see one specific edge case whichc should never happen.
-	panic("Should never be reached") //nolint: govet // debug line
 }
 
 // Serve accepts incoming ICAP connections on the listener l,

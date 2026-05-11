@@ -5,13 +5,13 @@
 package icap
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"testing"
 )
-
-const serverAddr = "localhost:11344"
 
 // REQMOD example 2 from RFC 3507, adjusted for order of headers, etc.
 func TestREQMOD2(t *testing.T) {
@@ -49,12 +49,22 @@ func TestREQMOD2(t *testing.T) {
 		"\r\n"
 
 	HandleFunc("/server", HandleREQMOD2)
+
+	// Bind the listener before starting the goroutine to avoid a dial race.
+	var lc net.ListenConfig
+	l, err := lc.Listen(t.Context(), "tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("could not bind listener: %s", err)
+	}
+	serverAddr := l.Addr().String()
+
 	go func() {
-		err := ListenAndServe(t.Context(), serverAddr, nil)
-		if err != nil {
-			t.Errorf("error listen and serve : %s", err)
+		serveErr := Serve(t.Context(), l, nil)
+		if serveErr != nil && !errors.Is(serveErr, context.Canceled) && !errors.Is(serveErr, context.DeadlineExceeded) {
+			t.Errorf("error listen and serve : %s", serveErr)
 		}
 	}()
+
 	var d net.Dialer
 	conn, err := d.DialContext(t.Context(), "tcp", serverAddr)
 	if err != nil {

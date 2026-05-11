@@ -39,7 +39,7 @@ type Request struct {
 	Preview    []byte               // the body data for an ICAP preview
 
 	// The HTTP messages.
-	Request *http.Request
+	Request  *http.Request
 	Response *http.Response
 }
 
@@ -147,7 +147,7 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 		if p := req.Header.Get("Preview"); p != "" {
 			moreBody := false
 
-			if previewSize, err := strconv.Atoi(p); err != nil && previewSize > 0 {
+			if previewSize, err := strconv.Atoi(p); err == nil && previewSize > 0 {
 				moreBody = true
 			}
 

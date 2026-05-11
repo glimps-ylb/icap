@@ -13,7 +13,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/http/httputil"
 	"strconv"
 	"strings"
 	"time"
@@ -160,7 +159,7 @@ func (w *respWriter) WriteHeader(code int, httpMessage any, hasBody bool) {
 	w.wroteHeader = true
 
 	if hasBody {
-		w.cw = httputil.NewChunkedWriter(w.conn.buf.Writer)
+		w.cw = NewChunkedWriter(w.conn.buf.Writer)
 	}
 }
 

@@ -240,7 +240,10 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter, maxPreviewBytes int) 
 	if rawRespHdr != nil {
 		request := req.Request
 		if request == nil {
-			request, _ = http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+			request, err = http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+			if err != nil {
+				return req, fmt.Errorf("error creating synthetic request: %w", err)
+			}
 		}
 		req.Response, err = http.ReadResponse(bufio.NewReader(bytes.NewBuffer(rawRespHdr)), request)
 		if err != nil {

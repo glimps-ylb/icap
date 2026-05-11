@@ -139,7 +139,10 @@ func (w *respWriter) WriteHeader(code int, httpMessage any, hasBody bool) {
 		status = fmt.Sprintf("status code %d", code)
 	}
 	if _, err = fmt.Fprintf(bw, "ICAP/1.0 %d %s\r\n", code, status); err != nil {
-		log.Printf("cannot write on conn buffer : %s", err)
+		log.Printf("icap: WriteHeader: %s", err)
+		w.wroteHeader = true
+		w.conn.close()
+		return
 	}
 	if err := w.header.Write(bw); err != nil {
 		log.Printf("cannot write header : %s", err)
@@ -174,13 +177,15 @@ func (w *respWriter) finishRequest() {
 		w.WriteHeader(http.StatusOK, nil, false)
 	}
 
-	if w.cw != nil && !w.wroteRaw {
+	if w.cw != nil {
 		if err := w.cw.Close(); err != nil {
 			log.Printf("cannot close resp writer : %s", err)
 		}
 		w.cw = nil
-		if _, err := io.WriteString(w.conn.buf, "\r\n"); err != nil {
-			log.Printf("cannot write to finalize response : %s", err)
+		if !w.wroteRaw {
+			if _, err := io.WriteString(w.conn.buf, "\r\n"); err != nil {
+				log.Printf("cannot write to finalize response : %s", err)
+			}
 		}
 	}
 

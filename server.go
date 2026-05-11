@@ -60,8 +60,8 @@ func newConn(rwc net.Conn, handler Handler) (c *conn, err error) {
 	c.remoteAddr = rwc.RemoteAddr().String()
 	c.handler = handler
 	c.rwc = rwc
-	br := bufio.NewReader(rwc)
-	bw := bufio.NewWriter(rwc)
+	br := bufio.NewReaderSize(rwc, 65536)
+	bw := bufio.NewWriterSize(rwc, 65536)
 	c.buf = bufio.NewReadWriter(br, bw)
 
 	return c, nil
@@ -117,6 +117,17 @@ func (c *conn) write400() {
 
 // Serve a new connection.
 func (c *conn) serve(ctx context.Context, maxPreviewBytes int, readTimeout time.Duration) {
+	connDone := make(chan struct{})
+	defer close(connDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			// Interrupt any blocking read/write so the serve loop exits promptly.
+			_ = c.rwc.SetDeadline(time.Now())
+		case <-connDone:
+		}
+	}()
+
 	defer func() {
 		err := recover()
 		if err == nil {

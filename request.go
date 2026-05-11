@@ -21,6 +21,8 @@ import (
 	"strings"
 )
 
+var errInvalidURLEscape = errors.New("invalid URL escape")
+
 type badStringError struct {
 	what string
 	str  string
@@ -41,6 +43,16 @@ type Request struct {
 	// The HTTP messages.
 	Request  *http.Request
 	Response *http.Response
+}
+
+// readHTTPRequest wraps http.ReadRequest and translates invalid URL escape errors
+// into the errInvalidURLEscape sentinel for reliable comparison.
+func readHTTPRequest(r *bufio.Reader) (*http.Request, error) {
+	req, err := http.ReadRequest(r)
+	if err != nil && strings.Contains(err.Error(), "invalid URL escape") {
+		return nil, errInvalidURLEscape
+	}
+	return req, err
 }
 
 // ReadRequest reads and parses a request from b.
@@ -153,7 +165,7 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 
 			req.Preview, err = io.ReadAll(newChunkedReader(b))
 			if err != nil {
-				if strings.Contains(err.Error(), "ieof") {
+				if errors.Is(err, errIeof) {
 					// The data ended with "0; ieof", which the HTTP chunked reader doesn't understand.
 					moreBody = false
 					err = nil
@@ -174,8 +186,8 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 	// Construct the http.Request.
 	if rawReqHdr != nil {
 		invalidURLEscapeFixed := false
-		req.Request, err = http.ReadRequest(bufio.NewReader(bytes.NewBuffer(rawReqHdr)))
-		if err != nil && strings.Contains(err.Error(), "invalid URL escape") {
+		req.Request, err = readHTTPRequest(bufio.NewReader(bytes.NewBuffer(rawReqHdr)))
+		if errors.Is(err, errInvalidURLEscape) {
 			// Fix the request url
 			// Convert the rawReqHdr to string
 			// find the url\path start and end(should be in the status line
@@ -186,7 +198,7 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 			result[0] = strings.ReplaceAll(result[0], "%", "%25")
 			// The next is a compromise since when adding "\r\n" it causes the request parsing to fail
 			newReq := strings.Join(result, "\n")
-			req.Request, err = http.ReadRequest(bufio.NewReader(bytes.NewBufferString(newReq)))
+			req.Request, err = readHTTPRequest(bufio.NewReader(bytes.NewBufferString(newReq)))
 			if err != nil {
 				return req, fmt.Errorf("error while parsing HTTP request: %w", err)
 			}

@@ -9,6 +9,7 @@ package icap
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +17,15 @@ import (
 
 const maxLineLength = 4096 // assumed <= bufio.defaultBufSize
 
-var errLineTooLong = errors.New("header line too long")
+const (
+	maxHexDigits = 8                // 8 hex digits = max 0xFFFFFFFF ≈ 4 GiB ceiling
+	maxChunkSize = 16 * 1024 * 1024 // 16 MiB practical per-chunk limit
+)
+
+var (
+	errLineTooLong = errors.New("header line too long")
+	errIeof        = errors.New("ieof")
+)
 
 // NewChunkedReader returns a new chunkedReader that translates the data read from r
 // out of HTTP "chunked" format before returning it.
@@ -46,8 +55,23 @@ func (cr *chunkedReader) beginChunk() {
 	if cr.err != nil {
 		return
 	}
-	cr.n, cr.err = parseHexUint(line)
+	// Split off chunk extensions (e.g. "; ieof") — everything after the first ';'
+	sizeField := line
+	if before, after, ok := bytes.Cut(line, []byte(";")); ok {
+		ext := bytes.TrimSpace(after)
+		sizeField = bytes.TrimRight(before, " \t")
+		if bytes.Equal(ext, []byte("ieof")) {
+			cr.n = 0
+			cr.err = errIeof
+			return
+		}
+	}
+	cr.n, cr.err = parseHexUint(sizeField)
 	if cr.err != nil {
+		return
+	}
+	if cr.n > maxChunkSize {
+		cr.err = fmt.Errorf("chunk size %d exceeds maximum %d", cr.n, maxChunkSize)
 		return
 	}
 	if cr.n == 0 {
@@ -166,6 +190,12 @@ func (cw *chunkedWriter) Close() error {
 }
 
 func parseHexUint(v []byte) (n uint64, err error) {
+	if len(v) == 0 {
+		return 0, errors.New("invalid chunk length: empty")
+	}
+	if len(v) > maxHexDigits {
+		return 0, fmt.Errorf("invalid chunk length: too long (%d digits)", len(v))
+	}
 	for _, b := range v {
 		n <<= 4
 		switch {

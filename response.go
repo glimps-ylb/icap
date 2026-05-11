@@ -125,7 +125,13 @@ func (w *respWriter) WriteHeader(code int, httpMessage any, hasBody bool) {
 		w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
 	}
 
-	w.header.Set("Connection", "close")
+	// Echo Connection: close if the client requested it, unless the handler
+	// already set a Connection header explicitly.
+	if _, ok := w.header["Connection"]; !ok {
+		if strings.EqualFold(w.req.Header.Get("Connection"), "close") {
+			w.header.Set("Connection", "close")
+		}
+	}
 
 	bw := w.conn.buf.Writer
 	status := StatusText(code)

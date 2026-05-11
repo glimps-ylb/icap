@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 )
@@ -136,24 +137,18 @@ func (c *conn) serve(ctx context.Context, maxPreviewBytes int) {
 				log.Printf("icap: bad request from %s: %v", c.remoteAddr, err)
 				c.write400()
 			}
-			if err := c.rwc.Close(); err != nil {
-				log.Printf("cannot close response writer : %s", err)
-			}
-
 			break
 		}
 		if err != nil {
-
 			log.Println("error while reading request:", err)
-			if err := c.rwc.Close(); err != nil {
-				log.Printf("cannot close response writer : %s", err)
-			}
 			break
-
 		}
 
 		c.handler.ServeICAP(w, w.req)
 		w.finishRequest()
+		if strings.EqualFold(w.header.Get("Connection"), "close") {
+			break
+		}
 	}
 
 	c.close()

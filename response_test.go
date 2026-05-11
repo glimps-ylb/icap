@@ -17,6 +17,7 @@ import (
 func TestREQMOD2(t *testing.T) {
 	request := "REQMOD icap://icap-server.net/server?arg=87 ICAP/1.0\r\n" +
 		"Host: icap-server.net\r\n" +
+		"Connection: close\r\n" +
 		"Encapsulated: req-hdr=0, req-body=154\r\n" +
 		"\r\n" +
 		"POST /origin-resource/form.pl HTTP/1.1\r\n" +

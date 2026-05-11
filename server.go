@@ -21,6 +21,9 @@ import (
 	"time"
 )
 
+// DefaultMaxPreviewBytes is the default maximum number of bytes read from a preview body.
+const DefaultMaxPreviewBytes = 64 * 1024 // 64 KiB
+
 // Handler Objects implementing the Handler interface can be registered
 // to serve ICAP requests.
 //
@@ -63,9 +66,9 @@ func newConn(rwc net.Conn, handler Handler) (c *conn, err error) {
 }
 
 // Read next request from connection.
-func (c *conn) readRequest(ctx context.Context) (w *respWriter, err error) {
+func (c *conn) readRequest(ctx context.Context, maxPreviewBytes int) (w *respWriter, err error) {
 	var req *Request
-	if req, err = ReadRequest(ctx, c.buf); err != nil {
+	if req, err = ReadRequest(ctx, c.buf, maxPreviewBytes); err != nil {
 		return nil, err
 	}
 	if req == nil {
@@ -98,7 +101,7 @@ func (c *conn) close() {
 }
 
 // Serve a new connection.
-func (c *conn) serve(ctx context.Context) {
+func (c *conn) serve(ctx context.Context, maxPreviewBytes int) {
 	defer func() {
 		err := recover()
 		if err == nil {
@@ -112,7 +115,7 @@ func (c *conn) serve(ctx context.Context) {
 	}()
 	for {
 		var w *respWriter
-		w, err := c.readRequest(ctx)
+		w, err := c.readRequest(ctx, maxPreviewBytes)
 		// In a case of parsing error there should be an option to handle a dummy request to not fail the whole service.
 		if w == nil {
 			if err := c.rwc.Close(); err != nil {
@@ -140,11 +143,12 @@ func (c *conn) serve(ctx context.Context) {
 
 // A Server defines parameters for running an ICAP server.
 type Server struct {
-	Addr         string  // TCP address to listen on, ":1344" if empty
-	Handler      Handler // handler to invoke
-	ReadTimeout  time.Duration
-	WriteTimeout time.Duration
-	DebugLevel   int
+	Addr            string  // TCP address to listen on, ":1344" if empty
+	Handler         Handler // handler to invoke
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
+	DebugLevel      int
+	MaxPreviewBytes int // maximum bytes read from a preview body; 0 means DefaultMaxPreviewBytes
 }
 
 // ListenAndServe listens on the TCP network address srv.Addr and then
@@ -236,7 +240,11 @@ func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
 		if err != nil {
 			continue
 		}
-		go c.serve(ctx)
+		maxPreview := srv.MaxPreviewBytes
+		if maxPreview == 0 {
+			maxPreview = DefaultMaxPreviewBytes
+		}
+		go c.serve(ctx, maxPreview)
 	}
 }
 

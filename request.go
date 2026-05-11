@@ -23,6 +23,8 @@ import (
 
 var errInvalidURLEscape = errors.New("invalid URL escape")
 
+const maxSectionBytes = 1 * 1024 * 1024 // 1 MiB per encapsulated section
+
 type badStringError struct {
 	what string
 	str  string
@@ -56,7 +58,9 @@ func readHTTPRequest(r *bufio.Reader) (*http.Request, error) {
 }
 
 // ReadRequest reads and parses a request from b.
-func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err error) {
+// maxPreviewBytes caps the number of bytes read from a chunked preview body;
+// use DefaultMaxPreviewBytes as a sensible default when calling directly.
+func ReadRequest(ctx context.Context, b *bufio.ReadWriter, maxPreviewBytes int) (req *Request, err error) {
 	tp := textproto.NewReader(b.Reader)
 	req = new(Request)
 
@@ -105,15 +109,27 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 		if err != nil {
 			return nil, &badStringError{"malformed Encapsulated: header", s}
 		}
+		if value < 0 {
+			return nil, &badStringError{"negative offset in Encapsulated: header", s}
+		}
 
 		// Calculate the length of the previous section.
 		switch prevKey {
 		case "":
 			initialOffset = value
+			if initialOffset > maxSectionBytes {
+				return nil, fmt.Errorf("initial offset %d exceeds maximum %d", initialOffset, maxSectionBytes)
+			}
 		case "req-hdr":
 			reqHdrLen = value - prevValue
+			if reqHdrLen < 0 || reqHdrLen > maxSectionBytes {
+				return nil, fmt.Errorf("req-hdr section length %d out of range", reqHdrLen)
+			}
 		case "res-hdr":
 			respHdrLen = value - prevValue
+			if respHdrLen < 0 || respHdrLen > maxSectionBytes {
+				return nil, fmt.Errorf("res-hdr section length %d out of range", respHdrLen)
+			}
 		case "req-body", "opt-body", "res-body", "null-body":
 			return nil, fmt.Errorf("%s must be the last section", prevKey)
 		}
@@ -163,14 +179,19 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 				moreBody = true
 			}
 
-			req.Preview, err = io.ReadAll(newChunkedReader(b))
-			if err != nil {
-				if errors.Is(err, errIeof) {
+			cr := newChunkedReader(b).(*chunkedReader)
+			lr := io.LimitReader(cr, int64(maxPreviewBytes)+1)
+			data, _ := io.ReadAll(lr)
+			if int64(len(data)) > int64(maxPreviewBytes) {
+				return nil, fmt.Errorf("preview body exceeds maximum of %d bytes", maxPreviewBytes)
+			}
+			req.Preview = data
+			if cr.err != nil {
+				if errors.Is(cr.err, errIeof) {
 					// The data ended with "0; ieof", which the HTTP chunked reader doesn't understand.
 					moreBody = false
-					err = nil
-				} else {
-					return nil, err
+				} else if !errors.Is(cr.err, io.EOF) {
+					return nil, cr.err
 				}
 			}
 			var r io.Reader = bytes.NewBuffer(req.Preview)

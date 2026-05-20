@@ -21,6 +21,10 @@ import (
 	"strings"
 )
 
+var errInvalidURLEscape = errors.New("invalid URL escape")
+
+const maxSectionBytes = 1 * 1024 * 1024 // 1 MiB per encapsulated section
+
 type badStringError struct {
 	what string
 	str  string
@@ -39,12 +43,24 @@ type Request struct {
 	Preview    []byte               // the body data for an ICAP preview
 
 	// The HTTP messages.
-	Request *http.Request
+	Request  *http.Request
 	Response *http.Response
 }
 
+// readHTTPRequest wraps http.ReadRequest and translates invalid URL escape errors
+// into the errInvalidURLEscape sentinel for reliable comparison.
+func readHTTPRequest(r *bufio.Reader) (*http.Request, error) {
+	req, err := http.ReadRequest(r)
+	if err != nil && strings.Contains(err.Error(), "invalid URL escape") {
+		return nil, errInvalidURLEscape
+	}
+	return req, err
+}
+
 // ReadRequest reads and parses a request from b.
-func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err error) {
+// maxPreviewBytes caps the number of bytes read from a chunked preview body;
+// use DefaultMaxPreviewBytes as a sensible default when calling directly.
+func ReadRequest(ctx context.Context, b *bufio.ReadWriter, maxPreviewBytes int) (req *Request, err error) {
 	tp := textproto.NewReader(b.Reader)
 	req = new(Request)
 
@@ -93,15 +109,27 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 		if err != nil {
 			return nil, &badStringError{"malformed Encapsulated: header", s}
 		}
+		if value < 0 {
+			return nil, &badStringError{"negative offset in Encapsulated: header", s}
+		}
 
 		// Calculate the length of the previous section.
 		switch prevKey {
 		case "":
 			initialOffset = value
+			if initialOffset > maxSectionBytes {
+				return nil, fmt.Errorf("initial offset %d exceeds maximum %d", initialOffset, maxSectionBytes)
+			}
 		case "req-hdr":
 			reqHdrLen = value - prevValue
+			if reqHdrLen < 0 || reqHdrLen > maxSectionBytes {
+				return nil, fmt.Errorf("req-hdr section length %d out of range", reqHdrLen)
+			}
 		case "res-hdr":
 			respHdrLen = value - prevValue
+			if respHdrLen < 0 || respHdrLen > maxSectionBytes {
+				return nil, fmt.Errorf("res-hdr section length %d out of range", respHdrLen)
+			}
 		case "req-body", "opt-body", "res-body", "null-body":
 			return nil, fmt.Errorf("%s must be the last section", prevKey)
 		}
@@ -147,18 +175,23 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 		if p := req.Header.Get("Preview"); p != "" {
 			moreBody := false
 
-			if previewSize, err := strconv.Atoi(p); err != nil && previewSize > 0 {
+			if previewSize, err := strconv.Atoi(p); err == nil && previewSize > 0 {
 				moreBody = true
 			}
 
-			req.Preview, err = io.ReadAll(newChunkedReader(b))
-			if err != nil {
-				if strings.Contains(err.Error(), "ieof") {
+			cr := newChunkedReader(b).(*chunkedReader)
+			lr := io.LimitReader(cr, int64(maxPreviewBytes)+1)
+			data, _ := io.ReadAll(lr)
+			if int64(len(data)) > int64(maxPreviewBytes) {
+				return nil, fmt.Errorf("preview body exceeds maximum of %d bytes", maxPreviewBytes)
+			}
+			req.Preview = data
+			if cr.err != nil {
+				if errors.Is(cr.err, errIeof) {
 					// The data ended with "0; ieof", which the HTTP chunked reader doesn't understand.
 					moreBody = false
-					err = nil
-				} else {
-					return nil, err
+				} else if !errors.Is(cr.err, io.EOF) {
+					return nil, cr.err
 				}
 			}
 			var r io.Reader = bytes.NewBuffer(req.Preview)
@@ -174,8 +207,8 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 	// Construct the http.Request.
 	if rawReqHdr != nil {
 		invalidURLEscapeFixed := false
-		req.Request, err = http.ReadRequest(bufio.NewReader(bytes.NewBuffer(rawReqHdr)))
-		if err != nil && strings.Contains(err.Error(), "invalid URL escape") {
+		req.Request, err = readHTTPRequest(bufio.NewReader(bytes.NewBuffer(rawReqHdr)))
+		if errors.Is(err, errInvalidURLEscape) {
 			// Fix the request url
 			// Convert the rawReqHdr to string
 			// find the url\path start and end(should be in the status line
@@ -186,7 +219,7 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 			result[0] = strings.ReplaceAll(result[0], "%", "%25")
 			// The next is a compromise since when adding "\r\n" it causes the request parsing to fail
 			newReq := strings.Join(result, "\n")
-			req.Request, err = http.ReadRequest(bufio.NewReader(bytes.NewBufferString(newReq)))
+			req.Request, err = readHTTPRequest(bufio.NewReader(bytes.NewBufferString(newReq)))
 			if err != nil {
 				return req, fmt.Errorf("error while parsing HTTP request: %w", err)
 			}
@@ -207,7 +240,10 @@ func ReadRequest(ctx context.Context, b *bufio.ReadWriter) (req *Request, err er
 	if rawRespHdr != nil {
 		request := req.Request
 		if request == nil {
-			request, _ = http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+			request, err = http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+			if err != nil {
+				return req, fmt.Errorf("error creating synthetic request: %w", err)
+			}
 		}
 		req.Response, err = http.ReadResponse(bufio.NewReader(bytes.NewBuffer(rawRespHdr)), request)
 		if err != nil {

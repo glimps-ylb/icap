@@ -13,7 +13,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/http/httputil"
 	"strconv"
 	"strings"
 	"time"
@@ -126,7 +125,13 @@ func (w *respWriter) WriteHeader(code int, httpMessage any, hasBody bool) {
 		w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
 	}
 
-	w.header.Set("Connection", "close")
+	// Echo Connection: close if the client requested it, unless the handler
+	// already set a Connection header explicitly.
+	if _, ok := w.header["Connection"]; !ok {
+		if strings.EqualFold(w.req.Header.Get("Connection"), "close") {
+			w.header.Set("Connection", "close")
+		}
+	}
 
 	bw := w.conn.buf.Writer
 	status := StatusText(code)
@@ -134,7 +139,10 @@ func (w *respWriter) WriteHeader(code int, httpMessage any, hasBody bool) {
 		status = fmt.Sprintf("status code %d", code)
 	}
 	if _, err = fmt.Fprintf(bw, "ICAP/1.0 %d %s\r\n", code, status); err != nil {
-		log.Printf("cannot write on conn buffer : %s", err)
+		log.Printf("icap: WriteHeader: %s", err)
+		w.wroteHeader = true
+		w.conn.close()
+		return
 	}
 	if err := w.header.Write(bw); err != nil {
 		log.Printf("cannot write header : %s", err)
@@ -160,7 +168,7 @@ func (w *respWriter) WriteHeader(code int, httpMessage any, hasBody bool) {
 	w.wroteHeader = true
 
 	if hasBody {
-		w.cw = httputil.NewChunkedWriter(w.conn.buf.Writer)
+		w.cw = NewChunkedWriter(w.conn.buf.Writer)
 	}
 }
 
@@ -169,13 +177,15 @@ func (w *respWriter) finishRequest() {
 		w.WriteHeader(http.StatusOK, nil, false)
 	}
 
-	if w.cw != nil && !w.wroteRaw {
+	if w.cw != nil {
 		if err := w.cw.Close(); err != nil {
 			log.Printf("cannot close resp writer : %s", err)
 		}
 		w.cw = nil
-		if _, err := io.WriteString(w.conn.buf, "\r\n"); err != nil {
-			log.Printf("cannot write to finalize response : %s", err)
+		if !w.wroteRaw {
+			if _, err := io.WriteString(w.conn.buf, "\r\n"); err != nil {
+				log.Printf("cannot write to finalize response : %s", err)
+			}
 		}
 	}
 

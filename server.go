@@ -13,12 +13,18 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"runtime/debug"
+	"strings"
+	"sync"
 	"time"
 )
+
+// DefaultMaxPreviewBytes is the default maximum number of bytes read from a preview body.
+const DefaultMaxPreviewBytes = 64 * 1024 // 64 KiB
 
 // Handler Objects implementing the Handler interface can be registered
 // to serve ICAP requests.
@@ -54,17 +60,17 @@ func newConn(rwc net.Conn, handler Handler) (c *conn, err error) {
 	c.remoteAddr = rwc.RemoteAddr().String()
 	c.handler = handler
 	c.rwc = rwc
-	br := bufio.NewReader(rwc)
-	bw := bufio.NewWriter(rwc)
+	br := bufio.NewReaderSize(rwc, 65536)
+	bw := bufio.NewWriterSize(rwc, 65536)
 	c.buf = bufio.NewReadWriter(br, bw)
 
 	return c, nil
 }
 
 // Read next request from connection.
-func (c *conn) readRequest(ctx context.Context) (w *respWriter, err error) {
+func (c *conn) readRequest(ctx context.Context, maxPreviewBytes int) (w *respWriter, err error) {
 	var req *Request
-	if req, err = ReadRequest(ctx, c.buf); err != nil {
+	if req, err = ReadRequest(ctx, c.buf, maxPreviewBytes); err != nil {
 		return nil, err
 	}
 	if req == nil {
@@ -96,8 +102,32 @@ func (c *conn) close() {
 	}
 }
 
+// write400 sends a minimal ICAP 400 Bad Request response directly to the
+// connection buffer and flushes it. Used when no respWriter exists yet.
+func (c *conn) write400() {
+	_, err := fmt.Fprintf(c.buf, "ICAP/1.0 400 Bad Request\r\nConnection: close\r\nEncapsulated: null-body=0\r\n\r\n")
+	if err != nil {
+		log.Printf("icap: write400: %s", err)
+		return
+	}
+	if err := c.buf.Flush(); err != nil {
+		log.Printf("icap: write400 flush: %s", err)
+	}
+}
+
 // Serve a new connection.
-func (c *conn) serve(ctx context.Context, debugLevel int) {
+func (c *conn) serve(ctx context.Context, maxPreviewBytes int, readTimeout time.Duration) {
+	connDone := make(chan struct{})
+	defer close(connDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			// Interrupt any blocking read/write so the serve loop exits promptly.
+			_ = c.rwc.SetDeadline(time.Now())
+		case <-connDone:
+		}
+	}()
+
 	defer func() {
 		err := recover()
 		if err == nil {
@@ -111,27 +141,30 @@ func (c *conn) serve(ctx context.Context, debugLevel int) {
 	}()
 	for {
 		var w *respWriter
-		w, err := c.readRequest(ctx)
+		w, err := c.readRequest(ctx, maxPreviewBytes)
 		// In a case of parsing error there should be an option to handle a dummy request to not fail the whole service.
 		if w == nil {
-			if err := c.rwc.Close(); err != nil {
-				log.Printf("cannot close response writer : %s", err)
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				log.Printf("icap: bad request from %s: %v", c.remoteAddr, err)
+				c.write400()
 			}
-
 			break
 		}
 		if err != nil {
-
 			log.Println("error while reading request:", err)
-			if err := c.rwc.Close(); err != nil {
-				log.Printf("cannot close response writer : %s", err)
-			}
 			break
-
 		}
 
 		c.handler.ServeICAP(w, w.req)
 		w.finishRequest()
+		if strings.EqualFold(w.header.Get("Connection"), "close") {
+			break
+		}
+		if readTimeout != 0 {
+			if err := c.rwc.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+				log.Printf("icap: set read deadline: %s", err)
+			}
+		}
 	}
 
 	c.close()
@@ -139,11 +172,12 @@ func (c *conn) serve(ctx context.Context, debugLevel int) {
 
 // A Server defines parameters for running an ICAP server.
 type Server struct {
-	Addr         string  // TCP address to listen on, ":1344" if empty
-	Handler      Handler // handler to invoke
-	ReadTimeout  time.Duration
-	WriteTimeout time.Duration
-	DebugLevel   int
+	Addr            string  // TCP address to listen on, ":1344" if empty
+	Handler         Handler // handler to invoke
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
+	DebugLevel      int
+	MaxPreviewBytes int // maximum bytes read from a preview body; 0 means DefaultMaxPreviewBytes
 }
 
 // ListenAndServe listens on the TCP network address srv.Addr and then
@@ -173,7 +207,10 @@ func (srv *Server) ListenAndServeTLS(ctx context.Context, cert, key string) erro
 		addr = ":1344"
 	}
 
-	config := &tls.Config{Certificates: []tls.Certificate{cer}}
+	config := &tls.Config{
+		Certificates: []tls.Certificate{cer},
+		MinVersion:   tls.VersionTLS12,
+	}
 	l, err := tls.Listen("tcp", addr, config)
 	if err != nil {
 		return err
@@ -185,11 +222,21 @@ func (srv *Server) ListenAndServeTLS(ctx context.Context, cert, key string) erro
 // new service thread for each.  The service threads read requests and
 // then call srv.Handler to reply to them.
 func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
-	defer func() {
-		if err := l.Close(); err != nil {
-			return
-		}
+	var once sync.Once
+	closeListener := func() {
+		once.Do(func() {
+			if err := l.Close(); err != nil {
+				log.Printf("icap: error closing listener: %v", err)
+			}
+		})
+	}
+	defer closeListener()
+
+	go func() {
+		<-ctx.Done()
+		closeListener()
 	}()
+
 	handler := srv.Handler
 	if handler == nil {
 		handler = DefaultServeMux
@@ -198,6 +245,9 @@ func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
 	for {
 		rw, err := l.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				log.Printf("icap: Accept error: %v", err)
@@ -219,10 +269,12 @@ func (srv *Server) Serve(ctx context.Context, l net.Listener) error {
 		if err != nil {
 			continue
 		}
-		go c.serve(ctx, srv.DebugLevel)
+		maxPreview := srv.MaxPreviewBytes
+		if maxPreview == 0 {
+			maxPreview = DefaultMaxPreviewBytes
+		}
+		go c.serve(ctx, maxPreview, srv.ReadTimeout)
 	}
-	// The next line is only there to see one specific edge case whichc should never happen.
-	panic("Should never be reached") //nolint: govet // debug line
 }
 
 // Serve accepts incoming ICAP connections on the listener l,
